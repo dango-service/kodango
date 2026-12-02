@@ -459,6 +459,17 @@ function Dango:onReaderReady()
 
     if not self:currentDocumentExcluded() then
         local ctx = self:ensureBookContext()
+        if ctx and ctx.media_type == "novel" then
+            local path = self.ui and self.ui.document and self.ui.document.file
+            local changed = false
+            for _, item in ipairs(self.queue) do
+                if item.document_path == path and item.payload and item.payload.media_type == "manga" then
+                    item.payload.media_type = "novel"
+                    changed = true
+                end
+            end
+            if changed then self:saveSettings() end
+        end
         local page = self:currentPage()
         if ctx and page then self:onPageUpdate(page) end
     end
@@ -650,7 +661,7 @@ function Dango:httpRequest(method, url, body_str)
     local headers = {
         ["Accept"] = "application/json",
         ["Authorization"] = "Bearer " .. self.api_token,
-        ["User-Agent"] = "Kodango/0.2.3",
+        ["User-Agent"] = "Kodango/0.2.4",
     }
     local source
     if body_str then

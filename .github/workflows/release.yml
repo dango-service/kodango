@@ -8,7 +8,7 @@ on:
       tag:
         description: 'Existing tag to release (must match VERSION)'
         required: true
-        default: 'v0.2.3'
+        default: 'v0.2.4'
 
 permissions:
   contents: read

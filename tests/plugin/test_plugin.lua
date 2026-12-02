@@ -177,6 +177,38 @@ test("MAL ID in filename overrides ambiguous title lookup", function()
     check(d:enqueueChapter(1, true))
     check(state.disk.queue[1].payload.identifiers.mal_id == 188063)
 end)
+
+test("Spanish novel subjects preserve the novel format without inventing catalog IDs", function()
+    local path = "/fiction/Lord of the Mysteries - Volumen 08 - Viajero II.epub"
+    world(); archive(path, { ["content.opf"] = '<package><dc:title>Lord of the Mysteries — Volumen 08: Viajero II</dc:title><dc:identifier>urn:uuid:lotm-vol-08</dc:identifier><dc:subject>Fantasía</dc:subject><dc:subject>Novela Ligera</dc:subject><meta name="calibre:series" content="Lord of Mysteries"/></package>' })
+    local ctx = Metadata.resolve_document_context(path)
+    check(ctx.media_type == "novel" and ctx.title == "Lord of Mysteries")
+    check(ctx.identifiers.anilist_id == nil and ctx.identifiers.mal_id == nil)
+    local d = world(); d.ui.document.file = path; d.doc_context = ctx
+    check(d:enqueueChapter(162, true))
+    check(d.queue[1].payload.media_type == "novel" and d.queue[1].payload.chapter == 162)
+end)
+
+test("novel subject aliases are exact and do not misclassify graphic novels", function()
+    for _, subject in ipairs({ "Novel", "Light Novel", "Web Novel", "Novela", "Novela Ligera" }) do
+        local info = Metadata.parse_opf_xml('<package><dc:subject id="genre">' .. subject .. '</dc:subject></package>')
+        check(info.media_type == "novel", "unrecognized novel subject: " .. subject)
+    end
+    check(Metadata.parse_opf_xml('<package><dc:subject>Graphic Novel</dc:subject></package>').media_type == "manga")
+end)
+
+test("reopening a recognized novel repairs its queued format without losing progress", function()
+    local path = "/fiction/Lord of Mysteries.epub"
+    local d = world(); d.ui.document.file = path
+    archive(path, { ["content.opf"] = '<package><dc:title>Lord of Mysteries</dc:title><dc:subject>Novela Ligera</dc:subject></package>' })
+    state.disk.queue = {
+        { document_path = path, payload = { title = "Lord of Mysteries", media_type = "manga", chapter = 162 } },
+        { document_path = "/fiction/comic.cbz", payload = { title = "Comic", media_type = "manga", chapter = 9 } },
+    }
+    d:onReaderReady()
+    check(#state.disk.queue == 2 and state.disk.queue[1].payload.media_type == "novel")
+    check(state.disk.queue[1].payload.chapter == 162 and state.disk.queue[2].payload.media_type == "manga")
+end)
 test("volume title can be extracted from filename when EPUB omits it", function()
     local path = "/fiction/Lord of the Mysteries - Volumen 3 (Viajero) [NOVA].epub"
     world(); archive(path, { ["content.opf"] = '<package><dc:title>Lord of the Mysteries</dc:title></package>' })

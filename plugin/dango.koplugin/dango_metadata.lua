@@ -87,6 +87,10 @@ end
 
 function M.normalize_media_type(raw)
     local t = trim(raw):lower()
+    t = t:gsub("[%s%-]+", "_")
+    if t == "light_novel" or t == "web_novel" or t == "webnovel" or t == "novela" or t == "novela_ligera" then
+        return "novel"
+    end
     if VALID_MEDIA_TYPES[t] then
         return t
     end
@@ -334,6 +338,10 @@ function M.parse_opf_xml(xml)
         info.volume = parse_int(series_idx)
     end
     local lower = xml:lower()
+    for subject in lower:gmatch("<[%w_]*:?subject[^>]*>(.-)</[%w_]*:?subject>") do
+        local normalized = M.normalize_media_type(unescape_xml(subject))
+        if normalized ~= "manga" then info.media_type = normalized; break end
+    end
     for _, candidate in ipairs({ "manhwa", "manhua", "novel", "oneshot" }) do
         if lower:find("<dc:subject>" .. candidate .. "</dc:subject>", 1, true) then
             info.media_type = candidate
