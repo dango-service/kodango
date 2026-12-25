@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -47,6 +48,10 @@ func listBooksInDir(dir string, command string) ([]string, error) {
 			return nil
 		}
 		ext := strings.ToLower(filepath.Ext(d.Name()))
+		stem := strings.ToLower(strings.TrimSuffix(d.Name(), ext))
+		if strings.HasSuffix(stem, ".dango") {
+			return nil
+		}
 		if command == "cbz" && ext != ".cbz" {
 			return nil
 		}
@@ -68,6 +73,24 @@ func listBooksInDir(dir string, command string) ([]string, error) {
 	return books, nil
 }
 
+func parseFlexibleID(v any) int {
+	switch x := v.(type) {
+	case float64:
+		if x > 0 {
+			return int(x)
+		}
+	case json.Number:
+		if n, err := x.Int64(); err == nil && n > 0 {
+			return int(n)
+		}
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(x)); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
 func loadSidecarMetadata(path string) (metadata, bool, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -76,9 +99,55 @@ func loadSidecarMetadata(path string) (metadata, bool, error) {
 		}
 		return metadata{}, false, err
 	}
-	var m metadata
-	if err := json.Unmarshal(raw, &m); err != nil {
+	var payload struct {
+		Title       string         `json:"title"`
+		Series      string         `json:"series"`
+		MediaType   string         `json:"media_type"`
+		Volume      any            `json:"volume"`
+		MALID       any            `json:"mal_id"`
+		AniListID   any            `json:"anilist_id"`
+		Identifiers map[string]any `json:"identifiers"`
+		Chapters    []chapter      `json:"chapters"`
+		Bookmarks   []bookmark     `json:"bookmarks"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf})))
+	dec.UseNumber()
+	if err := dec.Decode(&payload); err != nil {
 		return metadata{}, false, fmt.Errorf("invalid sidecar %s: %w", path, err)
+	}
+	title := strings.TrimSpace(payload.Title)
+	if title == "" {
+		title = strings.TrimSpace(payload.Series)
+	}
+	mediaType := strings.TrimSpace(payload.MediaType)
+	if mt, ok := normalizeReadingType(mediaType); ok {
+		mediaType = mt
+	}
+	ids := map[string]int{}
+	for _, key := range []string{"mal_id", "anilist_id"} {
+		if rawVal, ok := payload.Identifiers[key]; ok {
+			if n := parseFlexibleID(rawVal); n > 0 {
+				ids[key] = n
+			}
+		}
+	}
+	if ids["mal_id"] <= 0 {
+		if n := parseFlexibleID(payload.MALID); n > 0 {
+			ids["mal_id"] = n
+		}
+	}
+	if ids["anilist_id"] <= 0 {
+		if n := parseFlexibleID(payload.AniListID); n > 0 {
+			ids["anilist_id"] = n
+		}
+	}
+	m := metadata{
+		Title:       title,
+		MediaType:   mediaType,
+		Volume:      parseFlexibleID(payload.Volume),
+		Identifiers: ids,
+		Chapters:    payload.Chapters,
+		Bookmarks:   payload.Bookmarks,
 	}
 	return m, true, nil
 }
@@ -87,8 +156,8 @@ func mergeSidecarDefaults(base metadata, sc metadata) metadata {
 	if base.Title == "" && strings.TrimSpace(sc.Title) != "" {
 		base.Title = strings.TrimSpace(sc.Title)
 	}
-	if base.MediaType == "" && readingType(sc.MediaType) {
-		base.MediaType = strings.ToLower(strings.TrimSpace(sc.MediaType))
+	if mt, ok := normalizeReadingType(sc.MediaType); base.MediaType == "" && ok {
+		base.MediaType = mt
 	}
 	if base.Volume == 0 && sc.Volume > 0 {
 		base.Volume = sc.Volume
@@ -139,49 +208,54 @@ func inspectDirectory(dir string, out io.Writer) error {
 			missingChaptersCount++
 			continue
 		}
-		hasMAL := false
-		hasAniList := false
 		series := ""
 		chCount := 0
+		ids := map[string]int{}
+		mergeIDs := func(found map[string]int) {
+			for k, v := range found {
+				if v > 0 && ids[k] <= 0 {
+					ids[k] = v
+				}
+			}
+		}
+		if s, ok := info["series"].(string); ok && s != "" {
+			series = s
+		}
 		if chs, ok := info["detected_chapters"].([]chapter); ok {
 			chCount = len(chs)
 		}
+		if foundIDs, ok := info["identifiers"].(map[string]int); ok {
+			mergeIDs(foundIDs)
+		}
+		mergeIDs(extractCatalogIDs(filepath.Base(book)))
 		if rawXML, ok := info["comicinfo_xml"].(string); ok && rawXML != "" {
-			if strings.Contains(strings.ToLower(rawXML), "mal_id") || strings.Contains(strings.ToLower(rawXML), "myanimelist") {
-				hasMAL = true
-			}
-			if strings.Contains(strings.ToLower(rawXML), "anilist") {
-				hasAniList = true
-			}
-			if doc, docErr := parseXML([]byte(rawXML)); docErr == nil {
+			mergeIDs(extractCatalogIDs(rawXML))
+			if doc, docErr := parseXML([]byte(rawXML)); docErr == nil && series == "" {
 				series = textField(doc.root(), "Series")
 			}
 		}
 		if rawOPF, ok := info["opf_xml"].(string); ok && rawOPF != "" {
-			lower := strings.ToLower(rawOPF)
-			if strings.Contains(lower, "mal_id") || strings.Contains(lower, "myanimelist") {
-				hasMAL = true
-			}
-			if strings.Contains(lower, "anilist") {
-				hasAniList = true
-			}
+			mergeIDs(extractCatalogIDs(rawOPF))
 		}
-		ids := map[string]int{}
 		if sc, ok := info["sidecar"].(map[string]any); ok {
 			if series == "" {
-				if t, ok := sc["title"].(string); ok {
-					series = t
+				if t, ok := sc["title"].(string); ok && strings.TrimSpace(t) != "" {
+					series = strings.TrimSpace(t)
+				} else if s, ok := sc["series"].(string); ok && strings.TrimSpace(s) != "" {
+					series = strings.TrimSpace(s)
 				}
 			}
 			if rawIDs, ok := sc["identifiers"].(map[string]any); ok {
 				for _, k := range []string{"mal_id", "anilist_id"} {
-					if v, ok := rawIDs[k].(float64); ok && int(v) > 0 {
-						ids[k] = int(v)
-						if k == "mal_id" {
-							hasMAL = true
-						} else {
-							hasAniList = true
-						}
+					if n := parseFlexibleID(rawIDs[k]); n > 0 {
+						ids[k] = n
+					}
+				}
+			}
+			for _, k := range []string{"mal_id", "anilist_id"} {
+				if ids[k] <= 0 {
+					if n := parseFlexibleID(sc[k]); n > 0 {
+						ids[k] = n
 					}
 				}
 			}
@@ -191,7 +265,7 @@ func inspectDirectory(dir string, out io.Writer) error {
 				}
 			}
 		}
-		missID := !hasMAL && !hasAniList && len(ids) == 0
+		missID := len(ids) == 0
 		missCh := chCount == 0
 		if missID {
 			missingIDsCount++

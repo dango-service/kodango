@@ -7,6 +7,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -22,15 +23,69 @@ const dcNamespace = "http://purl.org/dc/elements/1.1/"
 var chapterRE = regexp.MustCompile(`(?i)(?:chapters?|cap[ií]tulos?|cap|ch|\bc)[\s.#:_-]*([0-9]+(?:\.[0-9]+)?)`)
 var chapterLabelRE = regexp.MustCompile(`^[0-9]+(?:\.[0-9]+)?$`)
 var volumeRE = regexp.MustCompile(`(?i)(?:\bvol(?:umen?)?[\s.#:_-]*|\btomo\s*|\(\s*v|\bv)([0-9]+)`)
+var malIDPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)myanimelist\.net/manga/([0-9]+)`),
+	regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])mal(?:_id)?\s*[:=\-]\s*([0-9]+)`),
+	regexp.MustCompile(`(?i)\[mal\s*[:=\-]\s*([0-9]+)\]`),
+}
+var anilistIDPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)anilist\.co/manga/([0-9]+)`),
+	regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])(?:anilist(?:_id)?|al_id)\s*[:=\-]\s*([0-9]+)`),
+	regexp.MustCompile(`(?i)\[al\s*[:=\-]\s*([0-9]+)\]`),
+}
+
+func normalizeReadingType(raw string) (string, bool) {
+	t := strings.ToLower(strings.TrimSpace(raw))
+	t = strings.ReplaceAll(t, "-", "_")
+	t = strings.Join(strings.Fields(t), "_")
+	switch t {
+	case "manga", "manhwa", "manhua", "novel", "oneshot":
+		return t, true
+	case "light_novel", "web_novel", "webnovel", "novela", "novela_ligera":
+		return "novel", true
+	}
+	return "", false
+}
 
 func readingType(value string) bool {
-	switch value {
-	case "manga", "manhwa", "manhua", "novel", "oneshot":
-		return true
-	}
-	return false
+	_, ok := normalizeReadingType(value)
+	return ok
 }
-func number(value string) int { n, _ := strconv.Atoi(strings.TrimSpace(value)); return n }
+
+func extractCatalogIDs(text string) map[string]int {
+	ids := map[string]int{}
+	for _, re := range malIDPatterns {
+		if m := re.FindStringSubmatch(text); len(m) > 1 {
+			if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
+				ids["mal_id"] = n
+				break
+			}
+		}
+	}
+	for _, re := range anilistIDPatterns {
+		if m := re.FindStringSubmatch(text); len(m) > 1 {
+			if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
+				ids["anilist_id"] = n
+				break
+			}
+		}
+	}
+	return ids
+}
+
+func number(value string) int {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return 0
+	}
+	if n, err := strconv.Atoi(trimmed); err == nil {
+		return n
+	}
+	if f, err := strconv.ParseFloat(trimmed, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f == math.Trunc(f) && f > 0 && f < float64(math.MaxInt32) {
+		return int(f)
+	}
+	return 0
+}
 func first(nodes []*xmlElement) *xmlElement {
 	if len(nodes) > 0 {
 		return nodes[0]
@@ -238,8 +293,8 @@ func prepareCBZ(opts options, data metadata) (map[string][]byte, metadata, error
 		data.MediaType = "manga"
 		for _, tag := range strings.FieldsFunc(textField(root, "Tags"), func(r rune) bool { return r == ',' || r == ';' }) {
 			tag = strings.TrimSpace(tag)
-			if readingType(tag) {
-				data.MediaType = tag
+			if mt, ok := normalizeReadingType(tag); ok {
+				data.MediaType = mt
 				break
 			}
 		}
@@ -263,7 +318,7 @@ func prepareCBZ(opts options, data metadata) (map[string][]byte, metadata, error
 	tags := []string{data.MediaType}
 	for _, tag := range strings.FieldsFunc(textField(root, "Tags"), func(r rune) bool { return r == ',' || r == ';' }) {
 		tag = strings.TrimSpace(tag)
-		if tag != "" && !readingType(strings.ToLower(tag)) {
+		if _, isType := normalizeReadingType(tag); tag != "" && !isType {
 			tags = append(tags, tag)
 		}
 	}
@@ -397,8 +452,8 @@ func prepareEPUB(opts options, data metadata) (map[string][]byte, metadata, erro
 	if data.MediaType == "" {
 		data.MediaType = "novel"
 		for _, subject := range meta.children("subject") {
-			if readingType(subject.text()) {
-				data.MediaType = subject.text()
+			if mt, ok := normalizeReadingType(subject.text()); ok {
+				data.MediaType = mt
 				break
 			}
 		}
@@ -445,7 +500,7 @@ func prepareEPUB(opts options, data metadata) (map[string][]byte, metadata, erro
 		calibre("calibre:series_index", strconv.Itoa(data.Volume))
 	}
 	for _, node := range meta.children("subject") {
-		if readingType(strings.ToLower(strings.TrimSpace(node.text()))) {
+		if _, isType := normalizeReadingType(node.text()); isType {
 			meta.remove(node)
 		}
 	}
@@ -590,6 +645,110 @@ func writeSidecar(opts options, data metadata, out io.Writer) error {
 	}
 	return os.Rename(temp.Name(), path)
 }
+func epubInspectInfo(archive *zip.ReadCloser, doc *xmlDocument) (string, map[string]int, []chapter) {
+	series := ""
+	ids := map[string]int{}
+	if doc != nil {
+		root := doc.root()
+		if meta := first(root.children("metadata")); meta != nil {
+			for _, node := range meta.children("meta") {
+				if series == "" && node.attr("name") == "calibre:series" {
+					series = strings.TrimSpace(node.attr("content"))
+				}
+			}
+			for _, node := range meta.children("meta") {
+				if series == "" && node.attr("property") == "belongs-to-collection" {
+					series = strings.TrimSpace(node.text())
+				}
+			}
+			if series == "" {
+				series = strings.TrimSpace(textField(meta, "title"))
+			}
+		}
+		ids = extractCatalogIDs(string(doc.bytes()))
+	}
+	var chapters []chapter
+	seen := map[int]bool{}
+	collectLabel := func(label string) {
+		match := chapterRE.FindStringSubmatch(strings.TrimSpace(label))
+		if len(match) < 2 {
+			return
+		}
+		if strings.Contains(match[1], ".") {
+			return
+		}
+		chNum, err := strconv.Atoi(match[1])
+		if err != nil || chNum < 0 || seen[chNum] {
+			return
+		}
+		seen[chNum] = true
+		chapters = append(chapters, chapter{Chapter: chNum, Page: len(chapters) + 1})
+	}
+	var walkNCX func(node *xmlElement)
+	walkNCX = func(node *xmlElement) {
+		if node == nil {
+			return
+		}
+		if node.Name.Local == "navPoint" {
+			if label := first(node.children("navLabel")); label != nil {
+				collectLabel(textField(label, "text"))
+			}
+		}
+		for _, part := range node.Parts {
+			if part.Element != nil {
+				walkNCX(part.Element)
+			}
+		}
+	}
+	var walkNavXHTML func(node *xmlElement)
+	walkNavXHTML = func(node *xmlElement) {
+		if node == nil {
+			return
+		}
+		if node.Name.Local == "a" {
+			collectLabel(node.text())
+		}
+		for _, part := range node.Parts {
+			if part.Element != nil {
+				walkNavXHTML(part.Element)
+			}
+		}
+	}
+	for _, file := range archive.File {
+		lower := strings.ToLower(file.Name)
+		if !strings.HasSuffix(lower, ".ncx") {
+			continue
+		}
+		raw, err := zipRead(archive, file.Name)
+		if err != nil {
+			continue
+		}
+		if ncxDoc, err := parseXML(raw); err == nil {
+			walkNCX(ncxDoc.root())
+		}
+	}
+	if len(chapters) == 0 {
+		for _, file := range archive.File {
+			lower := strings.ToLower(file.Name)
+			if !strings.HasSuffix(lower, ".xhtml") && !strings.HasSuffix(lower, ".html") {
+				continue
+			}
+			if !strings.Contains(lower, "nav") && !strings.Contains(lower, "toc") {
+				continue
+			}
+			raw, err := zipRead(archive, file.Name)
+			if err != nil {
+				continue
+			}
+			if navDoc, err := parseXML(raw); err == nil {
+				walkNavXHTML(navDoc.root())
+			}
+		}
+	}
+	sort.Slice(chapters, func(i, j int) bool { return chapters[i].Chapter < chapters[j].Chapter })
+	return series, ids, chapters
+}
+
 func inspectBook(book string) (map[string]any, error) {
 	archive, err := zip.OpenReader(book)
 	if err != nil {
@@ -618,6 +777,14 @@ func inspectBook(book string) (map[string]any, error) {
 		}
 		result["opf_path"] = name
 		result["opf_xml"] = string(doc.bytes())
+		series, ids, chapters := epubInspectInfo(archive, doc)
+		if series != "" {
+			result["series"] = series
+		}
+		if len(ids) > 0 {
+			result["identifiers"] = ids
+		}
+		result["detected_chapters"] = chapters
 	}
 	if content, err := os.ReadFile(sidecarPath(book)); err == nil {
 		var value any
