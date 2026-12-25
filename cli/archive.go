@@ -51,12 +51,19 @@ func destinationFor(book, output string, inPlace bool) (string, error) {
 	return output, nil
 }
 
-func rewriteArchive(book, output string, changes map[string][]byte, epub, inPlace, force bool) error {
+func rewriteArchive(book, output string, changes map[string][]byte, epub, inPlace, force bool) (retErr error) {
 	if _, err := os.Stat(output); err == nil && !inPlace && !force {
 		return fmt.Errorf("output already exists: %s (use --force)", output)
 	} else if err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	backupCreated := false
+	renamed := false
+	defer func() {
+		if retErr != nil && backupCreated && !renamed {
+			_ = os.Remove(book + ".bak")
+		}
+	}()
 	if inPlace {
 		original, err := os.Open(book)
 		if err != nil {
@@ -67,6 +74,7 @@ func rewriteArchive(book, output string, changes map[string][]byte, epub, inPlac
 			original.Close()
 			return fmt.Errorf("create backup: %w", err)
 		}
+		backupCreated = true
 		_, copyErr := io.Copy(backup, original)
 		original.Close()
 		closeErr := backup.Close()
@@ -145,5 +153,9 @@ func rewriteArchive(book, output string, changes map[string][]byte, epub, inPlac
 	if err := before.Close(); err != nil {
 		return err
 	}
-	return os.Rename(temp.Name(), output)
+	if err := os.Rename(temp.Name(), output); err != nil {
+		return err
+	}
+	renamed = true
+	return nil
 }
