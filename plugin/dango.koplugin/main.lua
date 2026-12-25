@@ -40,6 +40,14 @@ local function normalize_server_url(url)
     return cleaned
 end
 
+local function normalize_pin(pin)
+    local cleaned = trim(pin):gsub("[%s%-]+", "")
+    if cleaned:match("^%d%d%d%d%d%d$") then
+        return cleaned
+    end
+    return nil
+end
+
 local function equal_settings(a, b)
     if type(a) ~= type(b) then return false end
     if type(a) ~= "table" then return a == b end
@@ -476,8 +484,8 @@ function Dango:onReaderReady()
             local has_ctx_ids = ctx_ids and ((ctx_ids.anilist_id and ctx_ids.anilist_id > 0) or (ctx_ids.mal_id and ctx_ids.mal_id > 0))
             for _, item in ipairs(self.queue) do
                 if item.document_path == path and item.payload then
-                    if ctx.media_type == "novel" and item.payload.media_type == "manga" then
-                        item.payload.media_type = "novel"
+                    if ctx.media_type and ctx.media_type ~= "" and item.payload.media_type ~= ctx.media_type then
+                        item.payload.media_type = ctx.media_type
                         changed = true
                     end
                     if has_ctx_ids then
@@ -710,15 +718,17 @@ local function origin(url)
     return scheme .. "://" .. parsed.host:lower() .. ":" .. tostring(port)
 end
 
-function Dango:httpRequest(method, url, body_str)
+function Dango:httpRequest(method, url, body_str, opts)
     local allowed_origin = origin(url)
     if not allowed_origin then return false, nil, "Invalid Dango HTTP/HTTPS URL" end
     local response_chunks = {}
     local headers = {
         ["Accept"] = "application/json",
-        ["Authorization"] = "Bearer " .. self.api_token,
         ["User-Agent"] = "Kodango/0.1.0",
     }
+    if not (opts and opts.skip_auth) and self.api_token ~= "" then
+        headers["Authorization"] = "Bearer " .. self.api_token
+    end
     local source
     if body_str then
         headers["Content-Type"] = "application/json"
@@ -785,7 +795,7 @@ function Dango:postScrobble(payload)
     local ok, code, body = self:httpRequest("POST", url, json.encode(payload))
     if not ok then return false, code, body end
     local decoded, result = pcall(json.decode, body)
-    if not decoded or type(result) ~= "table" or result.status ~= "queued" then
+    if not decoded or type(result) ~= "table" or (result.status ~= "queued" and result.status ~= "unchanged") then
         return false, code, "Dango did not confirm full queue acceptance: " .. tostring(body)
     end
     return true, code, body
@@ -944,6 +954,104 @@ function Dango:flushQueue(silent, manual)
     return sent, #self.queue
 end
 
+function Dango:pairWithPin(server_url, raw_pin, device_name)
+    local cleaned_url = normalize_server_url(server_url or "")
+    local base_url = base_server_url(cleaned_url)
+    if cleaned_url == "" or origin(base_url) == nil then
+        return false, _("Enter a valid Dango Server URL (http:// or https://).")
+    end
+    local pin = normalize_pin(raw_pin or "")
+    if not pin then
+        return false, _("Enter the 6-digit pairing PIN from Dango.")
+    end
+    local label = trim(device_name or "")
+    if label == "" then
+        label = "KOReader"
+    end
+    local claim_url = base_url .. "/api/v1/auth/pin/claim"
+    local body_json = json.encode({ pin = pin, name = label })
+    local ok, status_code, body = self:httpRequest("POST", claim_url, body_json, { skip_auth = true })
+    local decoded, result = pcall(json.decode, body or "")
+    if not ok then
+        local detail = (decoded and type(result) == "table" and type(result.error) == "string" and result.error) or tostring(body or "")
+        local err_msg = status_code and string.format("HTTP %d: %s", status_code, detail) or detail
+        return false, err_msg
+    end
+    if not decoded or type(result) ~= "table" or type(result.token) ~= "string" or trim(result.token) == "" then
+        return false, _("Dango did not return an API token.")
+    end
+    self:reloadSettings()
+    self.server_url = cleaned_url
+    self.api_token = trim(result.token)
+    self.last_error = ""
+    self.next_retry_at, self.retry_count = 0, 0
+    self:saveSettings()
+    if self.enabled and self.auto_sync and self:nextSendableEntry() and self:isNetworkConnected() then
+        self:scheduleFlush(0.5)
+    end
+    return true, result
+end
+
+function Dango:showPinPairDialog(prefill_url)
+    self:reloadSettings()
+    local dialog
+    dialog = MultiInputDialog:new{
+        title = _("Pair with Dango via PIN"),
+        fields = {
+            {
+                text = (prefill_url and prefill_url ~= "") and prefill_url or self.server_url,
+                hint = _("Server URL (e.g. https://dango.example.com)"),
+            },
+            {
+                text = "",
+                hint = _("6-digit Pairing PIN (e.g. 123456)"),
+            },
+            {
+                text = "KOReader",
+                hint = _("Device name (optional, e.g. KOReader)"),
+            },
+        },
+        buttons = {
+            {
+                {
+                    text = _("Cancel"),
+                    id = "close",
+                    callback = function()
+                        UIManager:close(dialog)
+                    end,
+                },
+                {
+                    text = _("Pair"),
+                    is_default = true,
+                    callback = function()
+                        local fields = dialog:getFields()
+                        local ok, res = self:pairWithPin(fields[1], fields[2], fields[3])
+                        if ok then
+                            UIManager:close(dialog)
+                            local msg
+                            if type(res.username) == "string" and res.username ~= "" then
+                                msg = string.format(_("Paired with Dango (%s) as %s."), res.username, res.name or "KOReader")
+                            else
+                                msg = string.format(_("Paired with Dango as %s."), res.name or "KOReader")
+                            end
+                            UIManager:show(InfoMessage:new{
+                                text = msg,
+                                timeout = 4,
+                            })
+                        else
+                            UIManager:show(InfoMessage:new{
+                                text = string.format(_("Dango PIN pairing failed:\n%s"), tostring(res)),
+                            })
+                        end
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
 function Dango:showSettingsDialog()
     self:reloadSettings()
     local dialog
@@ -967,6 +1075,14 @@ function Dango:showSettingsDialog()
                     id = "close",
                     callback = function()
                         UIManager:close(dialog)
+                    end,
+                },
+                {
+                    text = _("Pair with PIN"),
+                    callback = function()
+                        local fields = dialog:getFields()
+                        UIManager:close(dialog)
+                        self:showPinPairDialog(normalize_server_url(fields[1] or ""))
                     end,
                 },
                 {
@@ -1077,6 +1193,13 @@ function Dango:addToMainMenu(menu_items)
                     end
                     self:enqueueChapter(ch, true)
                     self:flushQueue(false)
+                end,
+            },
+            {
+                text = _("Pair with PIN"),
+                keep_menu_open = true,
+                callback = function()
+                    self:showPinPairDialog()
                 end,
             },
             {

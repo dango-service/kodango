@@ -7,7 +7,7 @@ Two independent tools for tracking reading progress with Dango:
 
 ## Install
 
-Download the plugin ZIP, copy the complete `dango.koplugin` directory into `koreader/plugins/`, and restart KOReader. Configure the Dango base URL and a personal API token under **Tools → Kodango → Server & API token**.
+Download the plugin ZIP, copy the complete `dango.koplugin` directory into `koreader/plugins/`, and restart KOReader. Pair with a 6-digit single-use PIN generated in Dango via **Tools → Kodango → Pair with PIN**, or configure the Dango base URL and a personal API token manually under **Tools → Kodango → Server & API token**.
 
 Keep the existing directory name when upgrading: it preserves compatibility with `settings/dango.lua`, saved exclusions and queued progress. See the [plugin manual](plugin/dango.koplugin/README.md).
 

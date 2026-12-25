@@ -4,9 +4,12 @@ Tracks completed chapters in CBZ/EPUB books and queues progress for Dango, inclu
 
 ## Install and configure
 
-Copy the entire `dango.koplugin` directory to `koreader/plugins/` and restart KOReader. Generate a personal token in Dango under **Settings → API**, then open **Tools → Kodango → Server & API token** in KOReader.
+Copy the entire `dango.koplugin` directory to `koreader/plugins/` and restart KOReader.
 
-Enter the Dango base URL reachable from the reader and the personal token. New configurations use `POST /api/v1/scrobble`; explicitly configured legacy reading endpoints remain supported. Use the final server URL: credentials are never forwarded across a host, port or protocol change.
+- **Pair with PIN (recommended):** In Dango, open **Connections → API Access** (or **Profile → API Access Tokens**), optionally enter a device label, and click **Pair with PIN** to generate a single-use 6-digit PIN valid for 5 minutes. In KOReader, open **Tools → Kodango → Pair with PIN**, enter the Dango base URL reachable from the reader and the 6-digit PIN, and tap **Pair**.
+- **Manual API token:** Generate a personal token (`dango_tok_...`) in Dango and paste it together with the Dango base URL under **Tools → Kodango → Server & API token**.
+
+New configurations use `POST /api/v1/scrobble`; explicitly configured legacy reading endpoints remain supported. Use the final server URL: credentials are never forwarded across a host, port or protocol change.
 
 The internal plugin name and `settings/dango.lua` remain unchanged so upgrades retain settings, exclusions and pending progress.
 

@@ -47,17 +47,45 @@ local function unescape_xml(s)
         end))
 end
 
+local function xml_tag_exact(xml, tag)
+    local escaped = tag:gsub("([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1")
+    local close_pat = "</" .. escaped .. "%s*>"
+    local search_pos = 1
+    while true do
+        local start_idx, name_end = xml:find("<" .. escaped, search_pos)
+        if not start_idx then
+            return nil
+        end
+        local next_char = xml:sub(name_end + 1, name_end + 1)
+        if next_char == "" or next_char:match("[%s>/]") then
+            local gt = xml:find(">", name_end + 1)
+            if not gt then
+                return nil
+            end
+            local open_inside = xml:sub(name_end + 1, gt - 1)
+            if open_inside:sub(-1) == "/" then
+                -- Skip self-closing empty tags like <Series/> or <Series />.
+                search_pos = gt + 1
+            else
+                local close_start, close_end = xml:find(close_pat, gt + 1)
+                if not close_start then
+                    return nil
+                end
+                return xml:sub(gt + 1, close_start - 1)
+            end
+        else
+            search_pos = name_end + 1
+        end
+    end
+end
+
 local function xml_tag(xml, tag)
     if type(xml) ~= "string" then
         return nil
     end
-    local escaped = tag:gsub("([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1")
-    local pattern = "<" .. escaped .. "%f[%s>][^>]*>(.-)</" .. escaped .. ">"
-    local val = xml:match(pattern)
+    local val = xml_tag_exact(xml, tag)
     if not val then
-        local lower_tag = tag:lower():gsub("([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1")
-        pattern = "<" .. lower_tag .. "%f[%s>][^>]*>(.-)</" .. lower_tag .. ">"
-        val = xml:match(pattern)
+        val = xml_tag_exact(xml, tag:lower())
     end
     if not val then
         return nil
@@ -560,7 +588,7 @@ end
 
 function M.resolve_document_context(doc_path, doc_props, doc_toc)
     local filename = (doc_path and doc_path:match("([^/\\]+)$")) or ""
-    local stem = doc_path and doc_path:gsub("%.[^%.]+$", "") or ""
+    local stem = doc_path and doc_path:gsub("%.[^%./\\]+$", "") or ""
     local dir = doc_path and doc_path:match("^(.*)[/\\][^/\\]+$") or ""
     local ext = (filename:match("%.([^%.]+)$") or ""):lower()
 
