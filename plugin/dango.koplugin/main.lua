@@ -724,7 +724,7 @@ function Dango:httpRequest(method, url, body_str, opts)
     local response_chunks = {}
     local headers = {
         ["Accept"] = "application/json",
-        ["User-Agent"] = "Kodango/0.1.0",
+        ["User-Agent"] = "Kodango/0.1.1",
     }
     if not (opts and opts.skip_auth) and self.api_token ~= "" then
         headers["Authorization"] = "Bearer " .. self.api_token

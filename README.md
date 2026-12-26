@@ -43,7 +43,7 @@ Project instructions live in [AGENTS.md](AGENTS.md). `CLAUDE.md` imports the sam
 ## Build and release
 
 ```sh
-go run ./scripts/package_release.go --tag v0.1.0
+go run ./scripts/package_release.go --tag v0.1.1
 ```
 
 The command builds the plugin ZIP, separate Windows/Linux CLI ZIPs and `SHA256SUMS.txt` under `dist/`. No interpreter or compiler is included in the downloads.
