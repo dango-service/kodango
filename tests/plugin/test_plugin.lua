@@ -48,11 +48,19 @@ package.preload["luasettings"] = function()
     end }
 end
 package.preload["ui/widget/container/widgetcontainer"] = function() return { extend = function(_, o) return o end } end
-for _, name in ipairs({ "ui/widget/infomessage", "ui/widget/multiinputdialog" }) do
-    package.preload[name] = function() return { new = function(_, o) return o end } end
-end
+package.preload["ui/widget/infomessage"] = function() return { new = function(_, o) return o end } end
+package.preload["ui/widget/multiinputdialog"] = function() return { new = function(_, o)
+    function o:onShowKeyboard() end
+    function o:getFields()
+        local out = {}
+        for i, f in ipairs(self.fields or {}) do out[i] = f.text end
+        return out
+    end
+    return o
+end } end
 package.preload["ui/uimanager"] = function() return {
     show = function(_, message) state.messages[#state.messages + 1] = message end,
+    close = function(_, widget) state.closed = (state.closed or 0) + 1; state.last_closed = widget end,
     scheduleIn = function(_, delay, fn)
         local task = { delay = delay, run = fn }
         state.tasks[#state.tasks + 1] = task
@@ -73,10 +81,15 @@ package.preload["logger"] = function() return { info = function() end, warn = fu
 package.preload["json"] = function() return {
     encode = function(payload) state.encoded = clone(payload); return "fixture-body" end,
     decode = function(body)
-        local status = body:match('"status"%s*:%s*"([^"]+)"')
-        if status then return { status = status } end
-        if body == "{}" then return {} end
-        error("invalid JSON")
+        if type(body) ~= "string" then error("invalid JSON") end
+        local trimmed = body:match("^%s*(.-)%s*$")
+        if trimmed:sub(1, 1) ~= "{" or trimmed:sub(-1) ~= "}" then error("invalid JSON") end
+        local out = {}
+        for _, key in ipairs({ "status", "token", "name", "username", "error" }) do
+            local value = trimmed:match('"' .. key .. '"%s*:%s*"([^"]*)"')
+            if value ~= nil then out[key] = value end
+        end
+        return out
     end,
 } end
 package.preload["ltn12"] = function() return { source = { string = function(body) return body end } } end
@@ -349,6 +362,13 @@ test("HTML 200 and partial Dango acceptance cannot lose a payload", function()
         check(#state.disk.queue == 1 and not d.is_flushing)
     end
 end)
+test("HTTP 202 unchanged clears queued payload without retrying forever", function()
+    local d = world(); d:onReaderReady(); d:enqueueChapter(1, true)
+    state.responses = { { code = 202, body = '{"status":"unchanged"}' } }
+    d:flushQueue(false)
+    check(#state.disk.queue == 0 and #state.requests == 1)
+    check(d.retry_count == 0 and state.disk.next_retry_at == 0 and state.disk.last_error == "")
+end)
 test("automatic errors honor backoff instead of blocking each page turn", function()
     local d = world(); d:onReaderReady(); d:enqueueChapter(1, true)
     state.responses = { { error = "timeout" } }; d:flushQueue(true)
@@ -433,5 +453,87 @@ test("extract_ids_from_text does not confuse mal_id with al_id substring", funct
     end
     local both = metadata.extract_ids_from_text("mal_id:108187 al_id:99549")
     check(both.mal_id == 108187 and both.anilist_id == 99549)
+end)
+test("PIN pairing exchanges 6-digit PIN without sending old Bearer token and flushes pending offline queue", function()
+    local d = world()
+    state.disk.auto_sync = true
+    state.disk.retry_count = 3
+    state.disk.next_retry_at = os.time() + 120
+    state.disk.queue = {
+        { document_path = "/fiction/book.cbz", payload = { title = "Fixture", media_type = "manga", chapter = 1, identifiers = { anilist_id = 123 } } },
+    }
+    state.responses = {
+        { code = 200, body = '{"token":"dango_tok_paired_123456","name":"Kindle","username":"hicham"}' },
+    }
+    local ok, res = d:pairWithPin("https://new-dango.test/api/v1/scrobble/", "123-456", "My KOReader")
+    check(ok and res.token == "dango_tok_paired_123456" and res.username == "hicham")
+    check(#state.requests == 1 and state.requests[1].url == "https://new-dango.test/api/v1/auth/pin/claim")
+    check(state.requests[1].headers.Authorization == nil, "old Bearer token must not be sent to PIN claim")
+    check(state.encoded.pin == "123456" and state.encoded.name == "My KOReader")
+    check(state.disk.server_url == "https://new-dango.test/api/v1/scrobble")
+    check(state.disk.api_token == "dango_tok_paired_123456")
+    check(state.disk.retry_count == 0 and state.disk.next_retry_at == 0)
+    check(#state.tasks == 1 and state.tasks[1].delay == 0.5)
+end)
+test("failed PIN pairing preserves existing server URL and API token", function()
+    local d = world()
+    local ok_bad, err_bad = d:pairWithPin("https://new-dango.test", "12345", "KOReader")
+    check(not ok_bad and err_bad:find("6-digit", 1, true) and #state.requests == 0)
+    check(state.disk.server_url == "https://dango.test" and state.disk.api_token == "fixture-token")
+
+    state.responses = { { code = 401, body = '{"error":"Invalid or expired pairing PIN"}' } }
+    local ok_401, err_401 = d:pairWithPin("https://new-dango.test", "123 456", "KOReader")
+    check(not ok_401 and err_401:find("HTTP 401", 1, true) and err_401:find("Invalid or expired pairing PIN", 1, true))
+    check(state.disk.server_url == "https://dango.test" and state.disk.api_token == "fixture-token")
+
+    state.responses = { { code = 200, body = '{"status":"ok"}' } }
+    local ok_missing, err_missing = d:pairWithPin("https://new-dango.test", "123456", "KOReader")
+    check(not ok_missing and err_missing:find("did not return an API token", 1, true))
+    check(state.disk.server_url == "https://dango.test" and state.disk.api_token == "fixture-token")
+end)
+test("PIN dialog and settings shortcut carry over typed server URL and localize labels", function()
+    local d = world()
+    d:showSettingsDialog()
+    local settings_dialog = state.messages[#state.messages]
+    settings_dialog.fields[1].text = "https://typed.dango.test"
+    settings_dialog.buttons[1][2].callback()
+    local pin_dialog = state.messages[#state.messages]
+    check(pin_dialog.fields[1].text == "https://typed.dango.test")
+    pin_dialog.fields[2].text = "654 321"
+    state.responses = {
+        { code = 200, body = '{"token":"dango_tok_dialog_987","name":"KOReader","username":"hicham"}' },
+    }
+    pin_dialog.buttons[1][2].callback()
+    check(state.disk.api_token == "dango_tok_dialog_987")
+    check(state.messages[#state.messages].text:find("Paired with Dango (hicham) as KOReader.", 1, true))
+
+    local l10n = require("dango_l10n")
+    local prev = _G.G_reader_settings
+    _G.G_reader_settings = { readSetting = function(_, k) if k == "language" then return "es_ES" end end }
+    check(l10n("Pair with PIN") == "Vincular con PIN")
+    _G.G_reader_settings = { readSetting = function(_, k) if k == "language" then return "ca" end end }
+    check(l10n("Pair with PIN") == "Vincular amb PIN")
+    _G.G_reader_settings = prev
+end)
+test("KOD-7 skips self-closing XML tags, preserves dotted parent dir paths, and repairs all media types", function()
+    local parsed = Metadata.parse_comicinfo_xml('<ComicInfo><Series/><Series>Real Title</Series><Tags>Manhwa</Tags></ComicInfo>')
+    check(parsed.title == "Real Title" and parsed.media_type == "manhwa", "expected self-closing <Series/> skipped")
+
+    local d = world()
+    local path = "/Series.2024/manhwa_book.cbz"
+    d.ui.document.file = path
+    archive(path, { ["ComicInfo.xml"] = '<ComicInfo><Series/><Series>Solo</Series><Tags>Manhwa</Tags></ComicInfo>' })
+    state.disk.queue = {
+        { document_path = path, payload = { title = "Solo", media_type = "manga", chapter = 5 } },
+    }
+    d:onReaderReady()
+    check(state.disk.queue[1].payload.media_type == "manhwa", "expected manga repaired to manhwa on reopen")
+
+    archive(path, { ["ComicInfo.xml"] = '<ComicInfo><Series>Solo</Series><Tags>Manga</Tags></ComicInfo>' })
+    d:onReaderReady()
+    check(state.disk.queue[1].payload.media_type == "manga", "expected manhwa repaired to manga on reopen")
+
+    local ctx = Metadata.resolve_document_context("/Series.2024/episode01")
+    check(type(ctx) == "table" and ctx.title ~= "Series", "extensionless path in dotted folder must not truncate directory")
 end)
 print(string.format("%d/%d KOReader plugin regressions passed (%s)", count, count, _VERSION))
